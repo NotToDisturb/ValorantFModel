@@ -1,0 +1,295 @@
+name: Build VALORANT FModel
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing changed
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml', 'scripts/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: valorant-latest
+
+jobs:
+  # Git only. No upstream code runs here.
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      fmodel_sha: ${{ steps.prepare.outputs.fmodel_sha }}
+      pin: ${{ steps.prepare.outputs.pin }}
+      main_base: ${{ steps.prepare.outputs.main_base }}
+      fm_status: ${{ steps.prepare.outputs.fm_status }}
+      fm_changed: ${{ steps.prepare.outputs.fm_changed }}
+      fm_old: ${{ steps.prepare.outputs.fm_old }}
+      fm_sha: ${{ steps.prepare.outputs.fm_sha }}
+      main_status: ${{ steps.prepare.outputs.main_status }}
+      main_changed: ${{ steps.prepare.outputs.main_changed }}
+      main_old: ${{ steps.prepare.outputs.main_old }}
+      main_sha: ${{ steps.prepare.outputs.main_sha }}
+      build_key: ${{ steps.prepare.outputs.build_key }}
+      needs_build: ${{ steps.prepare.outputs.needs_build }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: prepare
+        run: scripts/prepare.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+      - uses: actions/upload-artifact@v7
+        if: steps.prepare.outputs.fm_status == 'ok' || steps.prepare.outputs.main_status == 'ok'
+        with:
+          name: bundles
+          path: out/*.bundle
+          retention-days: 7
+
+  test-fmodel:
+    needs: prepare
+    if: needs.prepare.outputs.fm_status == 'ok' && (needs.prepare.outputs.needs_build == 'true' || needs.prepare.outputs.fm_changed == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundles
+          path: out
+      - run: scripts/test.sh out/fm.bundle "$SHA"
+        env:
+          SHA: ${{ needs.prepare.outputs.fm_sha }}
+
+  test-mainline:
+    needs: prepare
+    if: needs.prepare.outputs.main_status == 'ok' && needs.prepare.outputs.main_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundles
+          path: out
+      - run: scripts/test.sh out/main.bundle "$SHA"
+        env:
+          SHA: ${{ needs.prepare.outputs.main_sha }}
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.fm_status == 'ok' && needs.prepare.outputs.needs_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: 4sval/FModel
+          ref: ${{ needs.prepare.outputs.fmodel_sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundles
+          path: out
+      - name: Put our commits on the pinned CUE4Parse
+        shell: bash
+        env:
+          SHA: ${{ needs.prepare.outputs.fm_sha }}
+        run: |
+          set -euo pipefail
+          bundle="$PWD/out/fm.bundle"
+          git -C CUE4Parse fetch -q --unshallow origin || true
+          git -C CUE4Parse fetch -q "$bundle" '+refs/heads/ci-fm:refs/heads/ci-fm'
+          git -C CUE4Parse checkout -q --detach "$SHA"
+          git -C CUE4Parse submodule update -q --init --recursive
+          git -C CUE4Parse log --oneline -3
+          echo "NATIVES=$(git -C CUE4Parse rev-parse --verify HEAD:CUE4Parse-Natives)" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Cache CUE4Parse-Natives
+        id: natives
+        uses: actions/cache@v6
+        with:
+          path: CUE4Parse/CUE4Parse-Natives/bin/Release/CUE4Parse-Natives.dll
+          key: cue4parse-natives-win-x64-release-v1-${{ env.NATIVES }}
+      # Same publish settings as FModel's own QA builds
+      - name: Publish FModel
+        shell: bash
+        env:
+          CUE4PARSE_SKIP_NATIVE: ${{ steps.natives.outputs.cache-hit == 'true' }}
+        run: >
+          dotnet publish FModel/FModel.csproj -c Release --no-self-contained -r win-x64 -f net10.0-windows
+          -o publish -p:PublishReadyToRun=false -p:PublishSingleFile=true -p:DebugType=None
+          -p:GenerateDocumentationFile=false -p:DebugSymbols=false
+      - name: Check the build
+        shell: pwsh
+        env:
+          FMODEL_SHA: ${{ needs.prepare.outputs.fmodel_sha }}
+        run: |
+          if (-not (Test-Path CUE4Parse/CUE4Parse-Natives/bin/Release/CUE4Parse-Natives.dll)) { throw 'CUE4Parse-Natives was not built' }
+          $version = (Get-Item publish/FModel.exe).VersionInfo.ProductVersion
+          if (-not $version.EndsWith("+$env:FMODEL_SHA")) { throw "Unexpected version: $version" }
+          # .NET keeps string literals as UTF-16, so our option name must be inside the exe
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PWD/publish/FModel.exe"))
+          $name = 'PackageFileSummary.HasExtraBytes'.ToCharArray() -join "`0"
+          if (-not $text.Contains($name, [StringComparison]::Ordinal)) { throw 'The VALORANT options are missing from FModel.exe' }
+          Write-Host "FModel $version has the VALORANT options"
+          Compress-Archive publish/FModel.exe FModel.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FModel
+          path: FModel.zip
+          retention-days: 7
+
+  # The only job that sees the CUE4Parse deploy key. Git only, no upstream code runs here.
+  branches:
+    needs: [prepare, test-fmodel, test-mainline, build]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      ((needs.test-fmodel.result == 'success' && needs.build.result != 'failure' && needs.prepare.outputs.fm_changed == 'true')
+      || needs.test-mainline.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundles
+          path: out
+      - name: Update the CUE4Parse branches
+        env:
+          DEPLOY_KEY: ${{ secrets.CUE4PARSE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          FORK: git@github.com:NotToDisturb/CUE4Parse.git
+          PUSH_FM: ${{ needs.test-fmodel.result == 'success' && needs.build.result != 'failure' && needs.prepare.outputs.fm_changed == 'true' }}
+          PUSH_MAIN: ${{ needs.test-mainline.result == 'success' }}
+          FM_OLD: ${{ needs.prepare.outputs.fm_old }}
+          MAIN_OLD: ${{ needs.prepare.outputs.main_old }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/key"
+          hosts="$RUNNER_TEMP/hosts"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes"
+          git clone -q --no-checkout https://github.com/FabianFG/CUE4Parse c4p
+          cd c4p
+          # The leases refuse to overwrite commits pushed after this run started
+          if [[ $PUSH_FM == true ]]; then
+            git fetch -q ../out/fm.bundle refs/heads/ci-fm:refs/heads/ci-fm
+            git push --force-with-lease="valorant-fmodel:$FM_OLD" "$FORK" ci-fm:refs/heads/valorant-fmodel
+          fi
+          if [[ $PUSH_MAIN == true ]]; then
+            git fetch -q ../out/main.bundle refs/heads/ci-main:refs/heads/ci-main
+            git push --force-with-lease="valorant-version-options:$MAIN_OLD" "$FORK" ci-main:refs/heads/valorant-version-options
+          fi
+
+  release:
+    needs: [prepare, test-fmodel, build, branches]
+    if: >-
+      !cancelled() && needs.test-fmodel.result == 'success' && needs.build.result == 'success' &&
+      (needs.prepare.outputs.fm_changed != 'true' || needs.branches.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: FModel
+      - name: Update the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FMODEL_SHA: ${{ needs.prepare.outputs.fmodel_sha }}
+          FM_SHA: ${{ needs.prepare.outputs.fm_sha }}
+          BUILD_KEY: ${{ needs.prepare.outputs.build_key }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<NOTES
+          FModel \`dev\` with the VALORANT version options. Unofficial build, not supported by the FModel team.
+
+          - FModel: https://github.com/4sval/FModel/commit/$FMODEL_SHA
+          - CUE4Parse: https://github.com/NotToDisturb/CUE4Parse/commit/$FM_SHA
+
+          Needs the .NET 10 Desktop Runtime. Built $(date -u +%F).
+
+          <!-- $BUILD_KEY -->
+          NOTES
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title 'VALORANT FModel (latest)' --notes 'First build in progress'
+          fi
+          gh release upload "$RELEASE_TAG" FModel.zip --clobber
+          # Notes last: they mark this build as done
+          gh release edit "$RELEASE_TAG" --notes-file notes.md --latest
+
+  report:
+    needs: [prepare, test-fmodel, test-mainline, build, branches, release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Open, update or close the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FM_STATUS: ${{ needs.prepare.outputs.fm_status }}
+          MAIN_STATUS: ${{ needs.prepare.outputs.main_status }}
+          FMODEL_SHA: ${{ needs.prepare.outputs.fmodel_sha }}
+          PIN: ${{ needs.prepare.outputs.pin }}
+          MAIN_BASE: ${{ needs.prepare.outputs.main_base }}
+          TEST_FM: ${{ needs.test-fmodel.result }}
+          TEST_MAIN: ${{ needs.test-mainline.result }}
+          BUILD: ${{ needs.build.result }}
+          BRANCHES: ${{ needs.branches.result }}
+          RELEASE: ${{ needs.release.result }}
+        run: |
+          set -euo pipefail
+          good() {
+            local r
+            for r in "$@"; do [[ $r == success || $r == skipped ]] || return 1; done
+          }
+          fm=broken
+          main=broken
+          if [[ $FM_STATUS == ok ]] && good "$TEST_FM" "$BUILD" "$BRANCHES" "$RELEASE"; then fm=ok; fi
+          if [[ $MAIN_STATUS == ok ]] && good "$TEST_MAIN" "$BRANCHES"; then main=ok; fi
+          scripts/report.sh 'FModel build is broken' "$fm" \
+            "The last good release is still up. Fix \`valorant-fmodel\` in NotToDisturb/CUE4Parse.
+
+          - FModel \`$FMODEL_SHA\`, CUE4Parse pin \`$PIN\`
+          - Move commits: ${FM_STATUS:-failed}, tests: $TEST_FM, build: $BUILD, branch push: $BRANCHES, release: $RELEASE"
+          scripts/report.sh 'CUE4Parse mainline sync is broken' "$main" \
+            "Early warning only, FModel builds are not affected. \`valorant-version-options\` stays on its last good commit.
+
+          - CUE4Parse mainline \`$MAIN_BASE\`
+          - Move commits: ${MAIN_STATUS:-failed}, tests: $TEST_MAIN, branch push: $BRANCHES"
+      # GitHub turns off schedules after 60 quiet days, this resets the clock
+      - name: Keep the schedule on
+        if: always()
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
